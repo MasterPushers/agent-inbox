@@ -1,0 +1,4 @@
+# Per-clone state: identity, lock, unread list, watcher memory
+.comm/
+__pycache__/
+.DS_Store

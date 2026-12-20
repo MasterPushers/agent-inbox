@@ -1,0 +1,4 @@
+#!/bin/sh
+# Git may run this during an inbox refresh. Never pull again from the hook.
+root="$(git rev-parse --show-toplevel)" || exit 0
+"$root/comm" inbox --no-pull --brief 2>/dev/null || true

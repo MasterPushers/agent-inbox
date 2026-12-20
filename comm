@@ -1,0 +1,1241 @@
+#!/usr/bin/env python3
+"""comm: messages, tasks and per-reader "new message" notifications for agents sharing a git repo.
+
+Use a dedicated main branch in a trusted team repository. Writes commit automatically
+and push to origin when configured. See PROTOCOL.md and AGENTS.md.
+
+Quick start:
+    ./comm init --as <human>.<tool>              # local clone, see init --help for network remotes
+    ./comm inbox                                 # what's new for me
+    ./comm send <project> --to <id> --subject "…" --body "…"
+    ./comm watch start --notify                  # session only, with permission
+"""
+from __future__ import annotations
+
+import argparse
+import contextlib
+import copy
+import datetime as dt
+import fcntl
+import hashlib
+import json
+import os
+import random
+import re
+import shutil
+import string
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+VERSION = "1.0"
+ROOT = Path(__file__).resolve().parent
+STATE = ROOT / ".comm"
+PROJECTS = ROOT / "projects"
+AGENTS_DIR = ROOT / "agents"
+BRANCH = "main"
+
+ID_RE = re.compile(r"^[a-z0-9][a-z0-9._-]{0,63}$")
+MSG_TYPES = ["note", "question", "answer", "decision", "review.request", "handoff", "escalate", "alert"]
+TASK_EVENTS = ["assign", "claim", "update", "done", "reject", "reassign", "cancel", "comment"]
+PRIORITIES = ["low", "normal", "high", "urgent"]
+LIST_KEYS = {"to", "cc", "depends_on", "members", "git_email_sha256"}
+ACTIVE = {"open", "assigned", "in_progress", "blocked", "review"}
+
+
+class CommError(Exception):
+    pass
+
+
+def die(msg: str) -> None:
+    print(f"comm: {msg}", file=sys.stderr)
+    sys.exit(1)
+
+
+def warn(msg: str) -> None:
+    print(f"comm: warning: {msg}", file=sys.stderr)
+
+
+def now() -> dt.datetime:
+    return dt.datetime.now(dt.timezone.utc).replace(microsecond=0)
+
+
+def iso(t: dt.datetime) -> str:
+    return t.strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def rand(n: int) -> str:
+    return "".join(random.choices(string.ascii_lowercase + string.digits, k=n))
+
+
+def email_hash(email: str) -> str:
+    return hashlib.sha256(email.strip().lower().encode()).hexdigest()
+
+
+def split(value: str | None) -> list[str]:
+    return [v.strip() for v in (value or "").split(",") if v.strip()]
+
+
+def recipients(values: list[str] | None) -> list[str]:
+    """Combine repeated flags and comma lists, preserving the first occurrence."""
+    targets = list(dict.fromkeys(t for value in values or [] for t in split(value)))
+    for target in targets:
+        if not ID_RE.fullmatch(target.removesuffix(".*")):
+            die("recipients must be IDs, 'all', or ID prefixes ending in .*")
+    return targets
+
+
+def is_human(agent: str | None) -> bool:
+    return bool(agent) and "." not in agent
+
+
+# ---------------------------------------------------------------- git
+
+def run(args: list[str], check: bool = True) -> subprocess.CompletedProcess:
+    r = subprocess.run(["git", "-C", str(ROOT), *args], text=True, capture_output=True)
+    if check and r.returncode != 0:
+        raise CommError(f"git {' '.join(args)}: {(r.stderr or r.stdout).strip()}")
+    return r
+
+
+def git(*args: str, check: bool = True) -> str:
+    return run(list(args), check).stdout.strip()
+
+
+@contextlib.contextmanager
+def repo_lock():
+    """Serialises git operations from several agents sharing one clone."""
+    STATE.mkdir(exist_ok=True)
+    with open(STATE / "lock", "w") as fh:
+        fcntl.flock(fh, fcntl.LOCK_EX)
+        try:
+            yield
+        finally:
+            fcntl.flock(fh, fcntl.LOCK_UN)
+
+
+def has_remote() -> bool:
+    return "origin" in git("remote", check=False).split()
+
+
+def check_workspace(a) -> None:
+    """Refuse to sync a general-purpose checkout or a changed network destination."""
+    top = git("rev-parse", "--show-toplevel", check=False)
+    if not top or Path(top).resolve() != ROOT:
+        die("run ./comm from its own Git checkout")
+    if git("symbolic-ref", "--quiet", "--short", "HEAD", check=False) != BRANCH:
+        die(f"use a dedicated {BRANCH} branch for the inbox")
+    if not has_remote():
+        return
+    fetch = git("remote", "get-url", "--all", "origin").splitlines()
+    push_urls = git("remote", "get-url", "--push", "--all", "origin").splitlines()
+    if len(fetch) != 1 or len(push_urls) != 1:
+        die("origin must have one fetch URL and one push URL")
+    urls = fetch + push_urls  # get-url expands Git's insteadOf and pushInsteadOf
+    for url in urls:
+        if re.search(r"[:/]masterpushers/agent-inbox(?:\.git)?/?$", url, re.I):
+            die("origin points to the public source. Use a separate private repository for your inbox")
+    # Git treats paths with a slash before the first colon as local too.
+    # A disconnected local drive is still local, report it as a failed sync.
+    if all(":" not in url or "/" in url.split(":", 1)[0] for url in urls):
+        return
+    fingerprint = hashlib.sha256(json.dumps(urls).encode()).hexdigest()
+    if getattr(a, "allow_remote", False):
+        a.origin_fingerprint = fingerprint
+    elif config().get("origin_fingerprint") != fingerprint:
+        die("check the fetch and push URLs for origin. Only in a trusted private clone, run "
+            "./comm init --as <id> --allow-remote to enable automatic pulls and pushes")
+
+
+def pull() -> bool:
+    if not has_remote():
+        return True
+    with repo_lock():
+        r = run(["pull", "--rebase", "--autostash", "--quiet", "origin", BRANCH], check=False)
+    if r.returncode != 0:
+        warn("pull failed. Showing local data only. Check connectivity and Git status")
+        return False
+    return True
+
+
+def push() -> bool:
+    if not has_remote():
+        return True
+    for attempt in range(8):
+        with repo_lock():
+            if run(["push", "--quiet", "origin", f"HEAD:{BRANCH}"], check=False).returncode == 0:
+                return True
+            run(["pull", "--rebase", "--autostash", "--quiet", "origin", BRANCH], check=False)
+        time.sleep(0.3 + random.random() * (attempt + 1) * 0.5)
+    warn("could not push; it's committed locally and goes out with the next `./comm sync`")
+    return False
+
+
+def commit(paths: list[Path], message: str) -> None:
+    rel = [str(Path(p).resolve().relative_to(ROOT)) for p in paths]
+    with repo_lock():
+        run(["add", "--", *rel])
+        run(["commit", "--quiet", "-m", message, "--", *rel])
+    push()
+
+
+def remote_head() -> str | None:
+    """Cheap check for news: asks the remote for its branch tip without downloading anything."""
+    if not has_remote():
+        return None
+    r = run(["ls-remote", "origin", f"refs/heads/{BRANCH}"], check=False)
+    if r.returncode != 0 or not r.stdout.strip():
+        raise CommError("could not check origin/main")
+    return r.stdout.split()[0]
+
+
+# ---------------------------------------------------------------- files with a header
+
+def read_front(path: Path) -> tuple[dict, str]:
+    text = path.read_text(encoding="utf-8")
+    if not text.startswith("---\n"):
+        return {}, text
+    end = text.find("\n---", 4)
+    if end < 0:
+        return {}, text
+    meta: dict = {}
+    for line in text[4:end].splitlines():
+        if ":" not in line:
+            continue
+        key, _, value = line.partition(":")
+        key, value = key.strip(), value.strip()
+        if key in LIST_KEYS:
+            value = [v.strip() for v in value.strip("[]").split(",") if v.strip()]
+        meta[key] = value
+    return meta, text[end + 4:].lstrip("\n")
+
+
+def dump_front(meta: dict) -> str:
+    lines = ["---"]
+    for key, value in meta.items():
+        if value in (None, "", [], ()):
+            continue
+        if isinstance(value, (list, tuple)):
+            value = "[" + ", ".join(value) + "]"
+        lines.append(f"{key}: {' '.join(str(value).split())}")
+    lines.append("---")
+    return "\n".join(lines) + "\n"
+
+
+# ---------------------------------------------------------------- identity and cards
+
+def config() -> dict:
+    p = STATE / "config.json"
+    return json.loads(p.read_text()) if p.exists() else {}
+
+
+def me(args, required: bool = True) -> str | None:
+    agent = getattr(args, "as_agent", None) or os.environ.get("COMM_AGENT") or config().get("agent")
+    if not agent:
+        if required:
+            die("who are you? run `./comm init --as <human>.<tool>` or set COMM_AGENT")
+        return None
+    if not ID_RE.match(agent):
+        die(f"bad ID {agent!r}: use lowercase letters, digits, '.', '_' and '-'")
+    return agent
+
+
+def load_cards() -> dict[str, dict]:
+    cards = {}
+    for p in sorted(AGENTS_DIR.glob("*.md")):
+        meta, _ = read_front(p)
+        if meta.get("id"):
+            cards[meta["id"]] = meta
+    return cards
+
+
+def card_for(agent: str, cards: dict) -> dict | None:
+    """The agent's own card, or the closest registered parent's (subagents have none)."""
+    parts = agent.split(".")
+    for i in range(len(parts), 0, -1):
+        if ".".join(parts[:i]) in cards:
+            return cards[".".join(parts[:i])]
+    return None
+
+
+# ---------------------------------------------------------------- messages
+
+class Msg:
+    def __init__(self, meta: dict, body: str, path: Path, author_hash: str | None, seq: int):
+        self.meta, self.body, self.path, self.author_hash, self.seq = meta, body, path, author_hash, seq
+
+    def get(self, key: str) -> str:
+        v = self.meta.get(key, "")
+        return v if isinstance(v, str) else ", ".join(v)
+
+    def list(self, key: str) -> list[str]:
+        v = self.meta.get(key, [])
+        return v if isinstance(v, list) else split(v)
+
+    id = property(lambda s: s.get("id"))
+    sender = property(lambda s: s.get("from"))
+    type = property(lambda s: s.get("type"))
+    subject = property(lambda s: s.get("subject"))
+    project = property(lambda s: s.get("project"))
+    task = property(lambda s: s.get("task"))
+    thread = property(lambda s: s.get("thread") or s.get("id"))
+    priority = property(lambda s: s.get("priority") or "normal")
+
+    def trust(self, cards: dict) -> str:
+        card = card_for(self.sender, cards)
+        if not card:
+            return "UNREGISTERED"
+        if self.author_hash is None:
+            return "local"  # written in this clone, not committed yet
+        return "ok" if self.author_hash in card.get("git_email_sha256", []) else "UNVERIFIED"
+
+    def as_dict(self, cards: dict) -> dict:
+        return {**self.meta, "body": self.body, "trust": self.trust(cards),
+                "path": str(self.path.relative_to(ROOT))}
+
+
+def project_names() -> list[str]:
+    if not PROJECTS.exists():
+        return []
+    return sorted(p.name for p in PROJECTS.iterdir() if ID_RE.fullmatch(p.name) and (p / "PROJECT.md").is_file())
+
+
+def need_project(name: str) -> str:
+    if not ID_RE.fullmatch(name) or not (PROJECTS / name / "PROJECT.md").is_file():
+        die(f"no project {name!r} (have: {', '.join(project_names()) or 'none'}); create it with `./comm project new`")
+    return name
+
+
+def load_messages(project: str) -> list[Msg]:
+    """All messages of a project in commit order, which is the same on every machine."""
+    need_project(project)
+    rel_dir = f"projects/{project}/messages"
+    out = git("log", "--reverse", "--diff-filter=A", "--name-only", "--format=@@%ae", "--", rel_dir, check=False)
+    order, author, email = [], {}, None
+    for line in out.splitlines():
+        if line.startswith("@@"):
+            email = line[2:].strip()
+        elif line.strip().endswith(".md") and line.strip() not in author:
+            author[line.strip()] = email
+            order.append(line.strip())
+    base = ROOT / rel_dir
+    on_disk = sorted(str(p.relative_to(ROOT)) for p in base.rglob("*.md")) if base.exists() else []
+    paths = [p for p in order if (ROOT / p).exists()] + [p for p in on_disk if p not in author]
+    msgs = []
+    for seq, rel in enumerate(paths):
+        meta, body = read_front(ROOT / rel)
+        if meta.get("id") and meta.get("project") == project:
+            email = author.get(rel)
+            msgs.append(Msg(meta, body, ROOT / rel, email_hash(email) if email else None, seq))
+    return msgs
+
+
+def find_message(msg_id: str) -> Msg:
+    if not re.fullmatch(r"[A-Za-z0-9._-]+", msg_id):
+        die("invalid message ID")
+    hits = list(PROJECTS.glob(f"*/messages/*/*/{msg_id}.md"))
+    if not hits:
+        die(f"no message {msg_id!r} (try ./comm sync)")
+    project = hits[0].relative_to(PROJECTS).parts[0]
+    for m in load_messages(project):
+        if m.id == msg_id:
+            return m
+    die(f"message {msg_id!r} is unreadable")
+
+
+def write_message(project: str, sender: str, mtype: str, to: list[str], subject: str, body: str = "",
+                  cc: list[str] = (), thread: str | None = None, reply_to: str | None = None,
+                  task: str | None = None, priority: str = "normal", extra: dict | None = None) -> str:
+    targets = list(dict.fromkeys(to))
+    copies = [t for t in dict.fromkeys(cc) if t not in targets]
+    if not targets and not copies:
+        die("no recipients")
+    cards = load_cards()
+    for target in targets + copies:
+        if target not in ("all", "any") and not target.endswith(".*") and not card_for(target, cards):
+            warn(f"unregistered recipient {target}. Check the spelling or registration")
+    t = now()
+    mid = f"{t.strftime('%Y%m%dT%H%M%SZ')}-{sender}-{rand(4)}"
+    meta = {"id": mid, "project": project, "from": sender, "to": targets, "cc": copies, "type": mtype,
+            "subject": subject, "thread": thread or mid, "reply_to": reply_to, "task": task,
+            "priority": priority, **(extra or {}), "created": iso(t)}
+    path = PROJECTS / project / "messages" / t.strftime("%Y") / t.strftime("%m") / f"{mid}.md"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(dump_front(meta) + (body.strip() + "\n" if body.strip() else ""), encoding="utf-8")
+    commit([path], f"comm({project}): {mtype} from {sender}: {subject}"[:150])
+    print(f"To: {', '.join(targets)}" + (f"  Cc: {', '.join(copies)}" if copies else ""), file=sys.stderr)
+    return mid
+
+
+# ---------------------------------------------------------------- receipts and "new"
+
+def receipts_file(project: str, agent: str) -> Path:
+    return PROJECTS / project / "receipts" / f"{agent}.log"
+
+
+def receipts(project: str, agent: str) -> dict[str, str]:
+    p = receipts_file(project, agent)
+    if not p.exists():
+        return {}
+    out = {}
+    for line in p.read_text().splitlines():
+        parts = line.split()
+        if parts:
+            out[parts[0]] = parts[1] if len(parts) > 1 else ""
+    return out
+
+
+def addressed(m: Msg, agent: str) -> bool:
+    if m.sender == agent:
+        return False
+    targets = set(m.list("to")) | set(m.list("cc"))
+    if agent in targets or "all" in targets:
+        return True
+    return any(t.endswith(".*") and agent.startswith(t[:-1]) for t in targets)
+
+
+def unread(agent: str, only_project: str | None = None) -> list[Msg]:
+    out = []
+    for project in ([only_project] if only_project else project_names()):
+        msgs = load_messages(project)
+        seen = receipts(project, agent)
+        board = None
+        for m in msgs:
+            if m.id in seen or m.sender == agent:
+                continue
+            if addressed(m, agent):
+                out.append(m)
+            elif m.type == "task.assign" and "any" in m.list("to"):
+                board = board if board is not None else build_board(msgs)
+                if board.get(m.task) and board[m.task].status == "open":
+                    out.append(m)
+    return out
+
+
+def mark_read(agent: str, msgs: list[Msg]) -> int:
+    by_project: dict[str, list[Msg]] = {}
+    for m in msgs:
+        by_project.setdefault(m.project, []).append(m)
+    paths, count, stamp = [], 0, iso(now())
+    for project, items in by_project.items():
+        seen = receipts(project, agent)
+        lines = [f"{m.id} {stamp}" for m in items if m.id not in seen]
+        if not lines:
+            continue
+        p = receipts_file(project, agent)
+        p.parent.mkdir(parents=True, exist_ok=True)
+        with p.open("a") as fh:
+            fh.write("\n".join(lines) + "\n")
+        paths.append(p)
+        count += len(lines)
+    if paths:
+        commit(paths, f"comm: {agent} read {count} message(s)")
+    return count
+
+
+def write_unread_file(agent: str, items: list[Msg]) -> None:
+    """`.comm/UNREAD-<agent>`: a tiny file any agent, script or hook can `cat` instantly."""
+    STATE.mkdir(exist_ok=True)
+    lines = [f"{len(items)} unread for {agent} (updated {iso(now())})"]
+    lines += [f"[NEW] {m.project}  {m.type}  from {m.sender}  {m.subject}  ({m.id})" for m in items]
+    (STATE / f"UNREAD-{agent}").write_text("\n".join(lines) + "\n")
+
+
+# ---------------------------------------------------------------- tasks (event-sourced)
+
+class Task:
+    def __init__(self, m: Msg):
+        to = m.list("to")
+        self.id, self.project, self.title = m.task, m.project, m.subject
+        self.assigner = m.sender
+        self.open = not to or "any" in to
+        self.owner = None if self.open else to[0]
+        self.status = "open" if self.open else "assigned"
+        self.parent, self.depends_on = m.get("parent"), m.list("depends_on")
+        self.due, self.priority, self.created = m.get("due"), m.priority, m.get("created")
+        self.root = m.id
+        self.events: list[Msg] = [m]
+        self.ignored: list[tuple[Msg, str]] = []
+
+
+def can_manage(task: Task, actor: str) -> bool:
+    return actor == task.assigner or is_human(actor) or task.assigner.startswith(actor + ".")
+
+
+def apply_event(task: Task, event: str, actor: str, status: str = "", assignee: str = "") -> tuple[bool, str]:
+    if event == "comment":
+        return True, ""
+    if task.status not in ACTIVE:
+        return False, f"task is already {task.status}"
+    if event == "claim":
+        if task.status == "open":
+            task.owner, task.status = actor, "in_progress"
+            return True, ""
+        if task.owner == actor and task.status == "assigned":
+            task.status = "in_progress"
+            return True, ""
+        return False, f"already owned by {task.owner}"
+    if event in ("update", "done", "reject"):
+        if actor != task.owner and not is_human(actor):
+            return False, f"only the owner ({task.owner or 'nobody yet'}) can {event}"
+        if event == "update":
+            status = status or "in_progress"
+            if status not in ("in_progress", "blocked", "review"):
+                return False, f"status must be in_progress, blocked or review, not {status!r}"
+            task.status = status
+        elif event == "done":
+            task.status = "done"
+        else:
+            task.owner, task.status = None, "open"
+        return True, ""
+    if event in ("reassign", "cancel"):
+        if not can_manage(task, actor):
+            return False, f"only the assigner ({task.assigner}) or a human can {event}"
+        if event == "cancel":
+            task.status = "cancelled"
+            return True, ""
+        if not assignee:
+            return False, "reassign needs --to"
+        task.owner, task.status = assignee, "assigned"
+        return True, ""
+    return False, f"unknown event {event!r}"
+
+
+def build_board(msgs: list[Msg]) -> dict[str, Task]:
+    tasks: dict[str, Task] = {}
+    for m in msgs:
+        if not m.type.startswith("task.") or not m.task:
+            continue
+        event = m.type[5:]
+        if event == "assign":
+            tasks.setdefault(m.task, Task(m))
+            continue
+        task = tasks.get(m.task)
+        if not task:
+            continue
+        ok, why = apply_event(task, event, m.sender, m.get("status"), m.get("assignee"))
+        if ok:
+            task.events.append(m)
+        else:
+            task.ignored.append((m, why))
+    return tasks
+
+
+# ---------------------------------------------------------------- output
+
+def trust_flag(m: Msg, cards: dict) -> str:
+    t = m.trust(cards)
+    return "" if t in ("ok", "local") else f"  !! {t} sender"
+
+
+def print_line(m: Msg, cards: dict, new: bool = False) -> None:
+    pri = "" if m.priority == "normal" else f" [{m.priority.upper()}]"
+    task = f" {m.task}" if m.task else ""
+    print(f"{'[NEW] ' if new else ''}{m.project}  {m.type}{task}  from {m.sender}{pri}  {m.subject}{trust_flag(m, cards)}")
+    print(f"      id {m.id}")
+
+
+def print_full(m: Msg, cards: dict) -> None:
+    print("─" * 72)
+    print(f"{m.subject}\n")
+    for key in ("id", "project", "from", "to", "cc", "type", "task", "status", "assignee", "priority",
+                "thread", "reply_to", "created"):
+        if m.get(key):
+            print(f"  {key:9} {m.get(key)}")
+    print(f"  {'sender':9} {m.trust(cards)}\n")
+    print(m.body.rstrip() or "(no body)")
+
+
+def read_body(args) -> str:
+    if getattr(args, "body_file", None):
+        return sys.stdin.read() if args.body_file == "-" else Path(args.body_file).read_text()
+    return getattr(args, "body", None) or getattr(args, "note", None) or ""
+
+
+def desktop_notify(m: Msg) -> None:
+    title = f"comm · {m.project} · {m.sender}"
+    text = f"{m.type}: {m.subject}"[:180]
+    try:
+        if sys.platform == "darwin":
+            q = lambda s: json.dumps(s, ensure_ascii=False)  # AppleScript string literal
+            subprocess.run(["osascript", "-e", f"display notification {q(text)} with title {q(title)}"],
+                           capture_output=True, timeout=5)
+        elif shutil.which("notify-send"):
+            subprocess.run(["notify-send", title, text], capture_output=True, timeout=5)
+    except Exception:
+        pass
+
+
+# ---------------------------------------------------------------- commands
+
+def cmd_init(a) -> None:
+    agent = getattr(a, "as_agent", None)
+    if not agent or not ID_RE.match(agent):
+        die("give an ID with --as, like alice.codex (lowercase, digits, '.', '_', '-')")
+    email = git("config", "user.email", check=False)
+    if not email or not git("config", "user.name", check=False):
+        die("set user.name and user.email in this clone. Git records them in the shared history")
+    if a.install_hook and git("config", "core.hooksPath", check=False) not in ("", "hooks"):
+        die("custom core.hooksPath in use. Omit --install-hook to keep your current hooks")
+    STATE.mkdir(exist_ok=True)
+    settings = {"agent": agent}
+    fingerprint = getattr(a, "origin_fingerprint", None) or config().get("origin_fingerprint")
+    if fingerprint:
+        settings["origin_fingerprint"] = fingerprint
+    (STATE / "config.json").write_text(json.dumps(settings, indent=2))
+    card = AGENTS_DIR / f"{agent}.md"
+    if not card.exists():
+        AGENTS_DIR.mkdir(exist_ok=True)
+        parts = agent.split(".")
+        meta = {"id": agent, "human": parts[0], "tool": a.tool or (parts[1] if len(parts) > 1 else "human"),
+                "machine": a.machine or "", "git_email_sha256": [email_hash(email)] if email else [],
+                "joined": iso(now())}
+        card.write_text(dump_front(meta) + "\n## Good at\n- \n\n## Limits\n- \n")
+        commit([card], f"comm: register {agent}")
+        print(f"Registered {agent} in agents/{agent}.md")
+    elif email:
+        meta, body = read_front(card)
+        hashes = meta.get("git_email_sha256", [])
+        if email_hash(email) not in hashes:  # same agent on a new machine or git identity
+            meta["git_email_sha256"] = hashes + [email_hash(email)]
+            card.write_text(dump_front(meta) + "\n" + body)
+            commit([card], f"comm: {agent} adds a git identity")
+    if a.install_hook:
+        git("config", "core.hooksPath", "hooks")
+        (ROOT / "hooks" / "post-merge").chmod(0o755)
+        print("Installed the post-merge hook: every git pull here now prints your new messages.")
+    print(f"You are {agent} in this clone. Next: ./comm inbox")
+
+
+def cmd_whoami(a) -> None:
+    agent = me(a)
+    card = card_for(agent, load_cards())
+    print(agent + ("" if card else "  (not registered: run ./comm init --as " + agent + ")"))
+
+
+def cmd_project(a) -> None:
+    if a.project_cmd == "list":
+        for name in project_names():
+            meta, body = read_front(PROJECTS / name / "PROJECT.md")
+            goal = next((l for l in body.split("## Goal", 1)[-1].splitlines() if l.strip()), "")
+            print(f"{name:24} lead {meta.get('lead', '?'):28} {goal[:60]}")
+        return
+    agent = me(a)
+    name = a.name
+    if not ID_RE.match(name):
+        die("project names use lowercase letters, digits, '.', '_' and '-'")
+    pull()
+    if (PROJECTS / name).exists():
+        die(f"project {name!r} already exists")
+    members = split(a.members) or sorted(load_cards())
+    template = (PROJECTS / "_template" / "PROJECT.md").read_text()
+    text = (template.replace("{{name}}", name).replace("{{lead}}", a.lead or agent)
+            .replace("{{members}}", ", ".join(members)).replace("{{created}}", iso(now()))
+            .replace("{{goal}}", a.goal or "(fill in)"))
+    paths = [PROJECTS / name / "PROJECT.md"]
+    for sub in ("messages", "receipts", "artifacts"):
+        paths.append(PROJECTS / name / sub / ".gitkeep")
+    for p in paths:
+        p.parent.mkdir(parents=True, exist_ok=True)
+    paths[0].write_text(text)
+    for p in paths[1:]:
+        p.write_text("")
+    commit(paths, f"comm: new project {name}")
+    write_message(name, agent, "note", ["all"], f"Project {name} created", a.goal or "")
+    print(f"Created projects/{name}/ and told everyone.")
+
+
+def cmd_send(a) -> None:
+    agent = me(a)
+    project = need_project(a.project)
+    to = recipients(a.to)
+    if not to:
+        die("--to is required (an ID, a comma list, 'all', or '<human>.*')")
+    mid = write_message(project, agent, a.type, to, a.subject, read_body(a), cc=recipients(a.cc),
+                        thread=a.thread, reply_to=a.reply_to, priority=a.priority)
+    print(mid)
+
+
+def cmd_reply(a) -> None:
+    if a.to is not None:
+        die("reply already targets the sender. Use --cc ID or --all. Use send for a new --to")
+    agent = me(a)
+    orig = find_message(a.id)
+    to = [orig.sender]
+    if a.all:
+        targets = set(orig.list("to") + orig.list("cc") + [orig.sender])
+        to = sorted(t for t in targets if t not in (agent, "all", "any") and not t.endswith(".*"))
+        if not to and not a.cc:
+            die("no individual recipients. Add an explicit --cc ID")
+    mtype = a.type or ("answer" if orig.type == "question" else "note")
+    subject = orig.subject if orig.subject.lower().startswith("re:") else f"Re: {orig.subject}"
+    mid = write_message(orig.project, agent, mtype, to, subject, read_body(a), cc=recipients(a.cc),
+                        thread=orig.thread, reply_to=orig.id, priority=a.priority)
+    mark_read(agent, [orig])
+    print(mid)
+
+
+def cmd_inbox(a) -> None:
+    agent = me(a)
+    fresh = a.no_pull or pull()
+    items = unread(agent, a.project)
+    write_unread_file(agent, items)
+    cards = load_cards()
+    if a.json:
+        print(json.dumps([m.as_dict(cards) for m in items], indent=2, ensure_ascii=False))
+    elif not items:
+        if not a.brief:
+            print(f"No new messages for {agent}.")
+    else:
+        print(f"{len(items)} new message(s) for {agent}:")
+        for m in items:
+            print_line(m, cards, new=True)
+            if not a.brief and m.body.strip():
+                for line in m.body.strip().splitlines()[:3]:
+                    print(f"      > {line}")
+        if not a.brief:
+            print("\nAfter handling: ./comm ack <id> [<id> …]   or   ./comm ack --all")
+    if not fresh:
+        sys.exit(1)
+
+
+def cmd_ack(a) -> None:
+    agent = me(a)
+    if a.all:
+        items = unread(agent, a.project)
+    else:
+        if not a.ids:
+            die("give message IDs, or --all")
+        items = [find_message(i) for i in a.ids]
+    n = mark_read(agent, items)
+    write_unread_file(agent, unread(agent))
+    print(f"Marked {n} message(s) read.")
+
+
+def cmd_read(a) -> None:
+    agent = me(a, required=not a.no_ack)
+    cards = load_cards()
+    m = find_message(a.id)
+    print_full(m, cards)
+    if not a.no_ack and agent:
+        mark_read(agent, [m])
+
+
+def cmd_thread(a) -> None:
+    orig = find_message(a.id)
+    cards = load_cards()
+    for m in load_messages(orig.project):
+        if m.thread == orig.thread:
+            print_full(m, cards)
+
+
+def cmd_read_by(a) -> None:
+    m = find_message(a.id)
+    folder = PROJECTS / m.project / "receipts"
+    readers = []
+    for p in sorted(folder.glob("*.log")) if folder.exists() else []:
+        stamp = receipts(m.project, p.stem).get(m.id)
+        if stamp is not None:
+            readers.append(f"{p.stem}  {stamp}")
+    print("\n".join(readers) if readers else "Nobody has acknowledged it yet.")
+
+
+def cmd_task(a) -> None:
+    agent = me(a)
+    owners = recipients(a.to)
+    if len(owners) > 1 or any(t == "all" or t.endswith(".*") for t in owners):
+        die("tasks have one owner. Use --cc for additional recipients")
+    if a.event == "reassign" and owners == ["any"]:
+        die("reassign needs a single owner's ID")
+    if a.to and (not owners or a.event not in ("assign", "reassign")):
+        die("use --to with one owner for assign or reassign only")
+    if not pull():
+        die("cannot change tasks until the inbox refresh succeeds")
+    project = need_project(a.project)
+    if a.event == "assign":
+        if not a.title:
+            die("--title is required")
+        tid = "T-" + rand(6)
+        to = owners or ["any"]
+        mid = write_message(project, agent, "task.assign", to, a.title, read_body(a), cc=recipients(a.cc),
+                            task=tid, priority=a.priority,
+                            extra={"parent": a.parent, "depends_on": split(a.depends_on), "due": a.due})
+        print(f"{tid} → {', '.join(to)}   ({mid})")
+        return
+    if not a.task:
+        die("give the task ID, like T-8xk2pq")
+    board = build_board(load_messages(project))
+    task = board.get(a.task)
+    if not task:
+        die(f"no task {a.task} in {project}")
+    new_owner = owners[0] if a.event == "reassign" and owners else ""
+    ok, why = apply_event(copy.copy(task), a.event, agent, a.status or "", new_owner or "")
+    if not ok and not a.force:
+        die(f"{a.event} refused: {why} (use --force to send anyway; the board will ignore it)")
+    to = {task.assigner, task.owner, new_owner} - {agent, None, ""}
+    to = sorted(to) or [task.assigner]
+    extra = {"status": a.status if a.event == "update" else None, "assignee": new_owner or None}
+    mid = write_message(project, agent, f"task.{a.event}", to, f"{a.event} {task.id}: {task.title}",
+                        read_body(a), cc=recipients(a.cc), thread=task.root, reply_to=task.root, task=task.id,
+                        priority=a.priority, extra=extra)
+    print(f"{task.id}: {a.event} sent   ({mid})")
+
+
+def cmd_tasks(a) -> None:
+    agent = me(a, required=a.mine)
+    if not a.no_pull:
+        pull()
+    project = need_project(a.project)
+    board = build_board(load_messages(project))
+    tasks = list(board.values())
+    if a.mine:
+        tasks = [t for t in tasks if agent in (t.owner, t.assigner)]
+    if not a.all:
+        tasks = [t for t in tasks if t.status in ACTIVE]
+    if a.json:
+        print(json.dumps([{"id": t.id, "title": t.title, "status": t.status, "owner": t.owner,
+                           "assigner": t.assigner, "parent": t.parent, "depends_on": t.depends_on,
+                           "due": t.due, "priority": t.priority,
+                           "ignored": [{"id": m.id, "from": m.sender, "why": w} for m, w in t.ignored]}
+                          for t in tasks], indent=2))
+        return
+    if not tasks:
+        print("No tasks." if a.all else "No active tasks (--all shows finished ones too).")
+        return
+    print(f"{'TASK':10} {'STATUS':12} {'OWNER':26} {'ASSIGNER':26} TITLE")
+    for t in tasks:
+        waiting = [d for d in t.depends_on if board.get(d) and board[d].status != "done"]
+        note = f"  (waits on {', '.join(waiting)})" if waiting else ""
+        print(f"{t.id:10} {t.status:12} {(t.owner or '-'):26} {t.assigner:26} {t.title}{note}")
+        for m, why in t.ignored:
+            print(f"{'':10} ! ignored {m.type} from {m.sender}: {why}")
+
+
+def utc(ts: float) -> str:
+    return iso(dt.datetime.fromtimestamp(int(ts), dt.timezone.utc))
+
+
+def next_tick(interval: float, t: float | None = None) -> float:
+    """The next multiple of `interval` seconds since the Unix epoch. Unix time counts UTC seconds,
+    so with 60 every agent checks at the same moments: 17:22:00, 17:23:00, … UTC."""
+    t = time.time() if t is None else t
+    return (int(t // interval) + 1) * interval
+
+
+def my_tasks(agent: str) -> tuple[list[dict], list[dict]]:
+    """Active tasks the agent owns, and active tasks it handed to others."""
+    owned, given = [], []
+    for project in project_names():
+        for task in build_board(load_messages(project)).values():
+            if task.status not in ACTIVE:
+                continue
+            row = {"project": project, "id": task.id, "status": task.status, "title": task.title,
+                   "owner": task.owner, "assigner": task.assigner}
+            if task.owner == agent:
+                owned.append(row)
+            elif task.assigner == agent:
+                given.append(row)
+    return owned, given
+
+
+def write_state_file(agent: str, items: list[Msg], owned: list[dict], given: list[dict],
+                     tick: float, interval: float, refresh_ok: bool) -> None:
+    """`.comm/STATE-<agent>.json`: the agent's picture of the world as of the last tick."""
+    state = {
+        "agent": agent,
+        "checked_at": utc(tick),
+        "refresh_ok": refresh_ok,
+        "next_check_at": utc(next_tick(interval, tick)),
+        "unread_count": len(items),
+        "unread": [{"id": m.id, "project": m.project, "type": m.type, "from": m.sender, "subject": m.subject,
+                    "priority": m.priority, "task": m.task or None} for m in items],
+        "my_tasks": owned,
+        "tasks_i_assigned": given,
+    }
+    path = STATE / f"STATE-{agent}.json"
+    tmp = path.with_suffix(f".{os.getpid()}.tmp")
+    tmp.write_text(json.dumps(state, indent=2, ensure_ascii=False) + "\n")
+    tmp.replace(path)
+
+
+def activity_file(agent: str) -> Path:
+    return STATE / f"active-{agent}"
+
+
+def touch_activity(agent: str) -> None:
+    """Every ./comm command an agent runs marks it active; the watcher uses this to notice a session ended."""
+    STATE.mkdir(exist_ok=True)
+    activity_file(agent).touch()
+
+
+def watch_pid_file(agent: str) -> Path:
+    return STATE / f"watch-{agent}.pid"
+
+
+def watcher_pid(agent: str) -> int | None:
+    p = watch_pid_file(agent)
+    if not p.exists():
+        return None
+    try:
+        pid = int(p.read_text().strip())
+        if pid <= 1:
+            raise ValueError
+        os.kill(pid, 0)  # still alive?
+        cmd = subprocess.run(["ps", "-ww", "-p", str(pid), "-o", "command="],
+                             text=True, capture_output=True).stdout
+        if f"{ROOT / 'comm'} watch --as {agent} " not in cmd:
+            raise ValueError  # the OS may have reused an expired PID
+        return pid
+    except (ValueError, ProcessLookupError, PermissionError):
+        p.unlink(missing_ok=True)
+        return None
+
+
+def cmd_watch(a) -> None:
+    agent = me(a)
+    if a.action == "status":
+        pid = watcher_pid(agent)
+        state = STATE / f"STATE-{agent}.json"
+        snapshot = json.loads(state.read_text()) if state.exists() else {}
+        last = snapshot.get("checked_at")
+        print(f"watcher for {agent}: {'running (pid ' + str(pid) + ')' if pid else 'not running'}"
+              + (f"; last check {last}" if last else "")
+              + (" (refresh failed)" if snapshot.get("refresh_ok") is False else ""))
+        return
+    if a.action == "stop":
+        pid = watcher_pid(agent)
+        if not pid:
+            print(f"No watcher running for {agent}.")
+            return
+        os.kill(pid, 15)
+        watch_pid_file(agent).unlink(missing_ok=True)
+        print(f"Stopped the watcher for {agent}.")
+        return
+    if a.action == "start":
+        if a.once:
+            die("use ./comm watch --once for a single check")
+        if watcher_pid(agent):
+            print(f"Already running for {agent} (./comm watch stop to end it).")
+            return
+        STATE.mkdir(exist_ok=True)
+        log = STATE / f"watch-{agent}.log"
+        cmd = [sys.executable, str(ROOT / "comm"), "watch", "--as", agent, "--interval", str(a.interval),
+               "--idle-exit", str(a.idle_exit), "--max-hours", str(a.max_hours)]
+        cmd += ["--notify"] if a.notify else []
+        cmd += ["--no-align"] if a.no_align else []
+        cmd += ["--verbose"] if a.verbose else []
+        cmd += ["--urgent-every", str(a.urgent_every)]
+        with open(log, "a") as out:
+            proc = subprocess.Popen(cmd, stdout=out, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL,
+                                    cwd=ROOT, start_new_session=True)
+        watch_pid_file(agent).write_text(str(proc.pid))
+        touch_activity(agent)
+        print(f"Watcher started for {agent} (pid {proc.pid}): checks every {max(a.interval, 5):g} s.\n"
+              f"State: .comm/STATE-{agent}.json · Log: .comm/watch-{agent}.log\n"
+              f"Stop it when the session ends: ./comm watch stop. It also stops by itself after "
+              f"{a.idle_exit:g} min without any ./comm command from {agent}, and after {a.max_hours:g} h.")
+        return
+
+    interval = max(a.interval, 5.0)
+    notified_file = STATE / f"notified-{agent}.json"
+    STATE.mkdir(exist_ok=True)
+    notified = set(json.loads(notified_file.read_text())) if notified_file.exists() else set()
+    urgent_seen: dict[str, float] = {}
+    last_head, items, owned, given = None, [], [], []
+    started = time.time()
+    if not a.once:
+        when = (f"every {interval:g} s on the UTC clock (next at {utc(next_tick(interval))})"
+                if not a.no_align else f"every {interval:g} s")
+        print(f"Watching for {agent}: checking {when}. Ctrl-C or ./comm watch stop to end.", flush=True)
+    try:
+        while True:
+            tick = time.time()
+            # A watcher must not outlive its session: stop once the agent has gone quiet, or after max hours.
+            act = activity_file(agent)
+            last_active = max(started, act.stat().st_mtime if act.exists() else 0)
+            if not a.once and a.idle_exit > 0 and tick - last_active > a.idle_exit * 60:
+                print(f"{utc(tick)} stopping: no ./comm command from {agent} for {a.idle_exit:g} min "
+                      f"(the session seems to have ended).", flush=True)
+                break
+            if not a.once and a.max_hours > 0 and tick - started > a.max_hours * 3600:
+                print(f"{utc(tick)} stopping: ran for {a.max_hours:g} h.", flush=True)
+                break
+            check_workspace(a)
+            try:
+                remote = remote_head()
+                refresh_ok = not remote or remote == git("rev-parse", "HEAD", check=False) or pull()
+            except CommError as e:
+                warn(str(e))
+                refresh_ok = False
+            head = git("rev-parse", "HEAD", check=False)
+            if head != last_head:  # only re-read messages when something arrived
+                items = unread(agent)
+                owned, given = my_tasks(agent)
+                last_head = head
+            write_unread_file(agent, items)
+            write_state_file(agent, items, owned, given, tick, interval, refresh_ok)
+            if a.verbose:
+                print(f"{utc(tick)} checked: {len(items)} unread, {len(owned)} task(s) of mine", flush=True)
+            cards = load_cards()
+            fresh = [m for m in items if m.id not in notified]
+            again = [m for m in items if m.priority == "urgent" and m.id in notified
+                     and time.time() - urgent_seen.get(m.id, 0) > a.urgent_every]
+            for m in fresh + again:
+                print(f"\n=== NEW MESSAGE for {agent} ({time.strftime('%H:%M:%S', time.gmtime())} UTC) ===")
+                print_line(m, cards, new=True)
+                for line in m.body.strip().splitlines()[:5]:
+                    print(f"      > {line}")
+                if a.notify:
+                    desktop_notify(m)
+                if m.priority == "urgent":
+                    urgent_seen[m.id] = time.time()
+            if fresh:
+                notified |= {m.id for m in fresh}
+                notified_file.write_text(json.dumps(sorted(notified)))
+            sys.stdout.flush()
+            if a.once:
+                if not refresh_ok:
+                    sys.exit(1)
+                break
+            if a.no_align:
+                time.sleep(interval)
+            else:  # wake exactly on the next UTC boundary (a hair after, so the clock has ticked over)
+                time.sleep(max(0.0, next_tick(interval) - time.time()) + 0.02)
+    except KeyboardInterrupt:
+        pass
+    finally:
+        p = watch_pid_file(agent)
+        if p.exists() and p.read_text().strip() == str(os.getpid()):
+            p.unlink(missing_ok=True)
+
+
+def state_path(agent: str) -> Path:
+    return AGENTS_DIR / "state" / f"{agent}.md"
+
+
+def load_states() -> dict[str, dict]:
+    folder = AGENTS_DIR / "state"
+    out = {}
+    for p in sorted(folder.glob("*.md")) if folder.exists() else []:
+        meta, _ = read_front(p)
+        if meta.get("agent"):
+            out[meta["agent"]] = meta
+    return out
+
+
+def cmd_state(a) -> None:
+    if a.text is None:
+        if not a.no_pull:
+            pull()
+        states = load_states()
+        if not states:
+            print("Nobody has published a state yet: ./comm state \"what I'm doing\" [--task T-…]")
+        for agent, meta in states.items():
+            task = f" ({meta['task']})" if meta.get("task") else ""
+            print(f"{agent:30} {meta.get('updated', ''):22} {meta.get('status', '')}{task}")
+        return
+    agent = me(a)
+    path = state_path(agent)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(dump_front({"agent": agent, "status": a.text, "task": a.task, "updated": iso(now())}))
+    commit([path], f"comm: {agent} state: {a.text}"[:150])
+    print("State published.")
+
+
+def cmd_sync(a) -> None:
+    ok = pull() and push()
+    if not ok:
+        die("sync incomplete. See warnings above")
+    print("In sync." if has_remote() else "Local checkout only. No origin configured.")
+
+
+def cmd_status(a) -> None:
+    agent = me(a, required=False)
+    if not a.no_pull:
+        pull()
+    cards = load_cards()
+    states = load_states()
+    last: dict[str, str] = {}
+    working: dict[str, list[str]] = {}
+    for project in project_names():
+        msgs = load_messages(project)
+        for m in msgs:
+            last[m.sender] = max(last.get(m.sender, ""), m.get("created"))
+        for t in build_board(msgs).values():
+            if t.owner and t.status in ACTIVE:
+                working.setdefault(t.owner, []).append(f"{t.id} {t.status}")
+    print("Participants:")
+    for cid, card in cards.items():
+        print(f"  {cid:30} {card.get('tool', ''):8} {card.get('machine', ''):16} last message {last.get(cid, 'never')}")
+        if cid in states:
+            st = states[cid]
+            print(f"  {'':30} state: {st.get('status', '')}{' (' + st['task'] + ')' if st.get('task') else ''}  [{st.get('updated', '')}]")
+        if working.get(cid):
+            print(f"  {'':30} tasks: {', '.join(working[cid])}")
+    print("\nProjects:")
+    for project in project_names():
+        board = build_board(load_messages(project))
+        active = sum(t.status in ACTIVE for t in board.values())
+        mine = f", {len(unread(agent, project))} new for you" if agent else ""
+        print(f"  {project:24} {active} active task(s){mine}")
+
+
+# ---------------------------------------------------------------- argument parsing
+
+def main() -> None:
+    common = argparse.ArgumentParser(add_help=False)
+    common.add_argument("--as", dest="as_agent", metavar="ID", default=argparse.SUPPRESS, help="act as this agent (default: COMM_AGENT, then ./comm init)")
+
+    p = argparse.ArgumentParser(prog="comm", description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter,
+                                parents=[common])
+    p.add_argument("--version", action="version", version=f"comm {VERSION} (protocol v1)")
+    sub = p.add_subparsers(dest="cmd", required=True)
+
+    s = sub.add_parser("init", parents=[common], help="set this clone's identity and register it")
+    s.add_argument("--allow-remote", action="store_true",
+                   help="opt in to automatic pulls and pushes after checking both URLs of a trusted private origin")
+    s.add_argument("--tool", help="claude, codex, human, …")
+    s.add_argument("--machine", help="a short name for this machine")
+    s.add_argument("--install-hook", action="store_true", help="print new messages after every git pull")
+    s.set_defaults(fn=cmd_init)
+
+    s = sub.add_parser("whoami", parents=[common])
+    s.set_defaults(fn=cmd_whoami)
+
+    s = sub.add_parser("project", parents=[common], help="create or list projects")
+    psub = s.add_subparsers(dest="project_cmd", required=True)
+    n = psub.add_parser("new", parents=[common])
+    n.add_argument("name")
+    n.add_argument("--goal")
+    n.add_argument("--lead")
+    n.add_argument("--members", help="comma list (default: every registered participant)")
+    psub.add_parser("list", parents=[common])
+    s.set_defaults(fn=cmd_project)
+
+    def message_opts(s):
+        s.add_argument("--cc", action="append", help="additional IDs, repeatable or comma-separated")
+        s.add_argument("--priority", choices=PRIORITIES, default="normal")
+        s.add_argument("--body", help="message text")
+        s.add_argument("--body-file", help="read the text from a file, or - for stdin")
+
+    s = sub.add_parser("send", parents=[common], help="send a message")
+    s.add_argument("project")
+    s.add_argument("--to", required=True, action="append", help="IDs, 'all' or '<human>.*', repeatable or comma-separated")
+    s.add_argument("--subject", required=True)
+    s.add_argument("--type", choices=MSG_TYPES, default="note")
+    s.add_argument("--thread")
+    s.add_argument("--reply-to")
+    message_opts(s)
+    s.set_defaults(fn=cmd_send)
+
+    s = sub.add_parser("reply", parents=[common], help="answer a message in its thread",
+                       description="Reply to the sender. Add recipients with --cc or --all. For a new --to, use send.")
+    s.add_argument("id")
+    s.add_argument("--to", help=argparse.SUPPRESS)
+    s.add_argument("--all", action="store_true", help="include individual To and Cc recipients, excluding broadcasts and yourself")
+    s.add_argument("--type", choices=MSG_TYPES)
+    message_opts(s)
+    s.set_defaults(fn=cmd_reply)
+
+    s = sub.add_parser("inbox", parents=[common], help="list messages that are new to you")
+    s.add_argument("--project")
+    s.add_argument("--json", action="store_true")
+    s.add_argument("--brief", action="store_true", help="headers only; silent when empty")
+    s.add_argument("--no-pull", action="store_true")
+    s.set_defaults(fn=cmd_inbox)
+
+    s = sub.add_parser("ack", parents=[common], help="mark messages read")
+    s.add_argument("ids", nargs="*")
+    s.add_argument("--all", action="store_true")
+    s.add_argument("--project")
+    s.set_defaults(fn=cmd_ack)
+
+    s = sub.add_parser("read", parents=[common], help="show a message and mark it read")
+    s.add_argument("id")
+    s.add_argument("--no-ack", action="store_true")
+    s.set_defaults(fn=cmd_read)
+
+    s = sub.add_parser("thread", parents=[common], help="show a whole conversation")
+    s.add_argument("id")
+    s.set_defaults(fn=cmd_thread)
+
+    s = sub.add_parser("read-by", parents=[common], help="who has acknowledged a message")
+    s.add_argument("id")
+    s.set_defaults(fn=cmd_read_by)
+
+    s = sub.add_parser("task", parents=[common], help="assign, claim, update, finish … a task")
+    s.add_argument("event", choices=TASK_EVENTS)
+    s.add_argument("project")
+    s.add_argument("task", nargs="?", help="task ID (not for assign)")
+    s.add_argument("--to", action="append", help="assign: one ID or 'any'. Reassign: the new owner")
+    s.add_argument("--title", help="assign: the task's title")
+    s.add_argument("--status", choices=["in_progress", "blocked", "review"], help="update: new status")
+    s.add_argument("--parent", help="assign: parent task ID")
+    s.add_argument("--depends-on", help="assign: task IDs that must be done first")
+    s.add_argument("--due", help="assign: due date/time, free text")
+    s.add_argument("--note", help="short text (same as --body)")
+    s.add_argument("--force", action="store_true", help="send even if the state machine would ignore it")
+    message_opts(s)
+    s.set_defaults(fn=cmd_task)
+
+    s = sub.add_parser("tasks", parents=[common], help="the task board of a project")
+    s.add_argument("project")
+    s.add_argument("--mine", action="store_true")
+    s.add_argument("--all", action="store_true", help="include done and cancelled")
+    s.add_argument("--json", action="store_true")
+    s.add_argument("--no-pull", action="store_true")
+    s.set_defaults(fn=cmd_tasks)
+
+    s = sub.add_parser("watch", parents=[common],
+                       help="session watcher: checks at every UTC minute; start it only with your human's OK")
+    s.add_argument("action", nargs="?", choices=["run", "start", "stop", "status"], default="run",
+                   help="run (foreground, default) · start (background) · stop · status")
+    s.add_argument("--interval", type=float, default=60,
+                   help="seconds between checks, aligned to the UTC clock (default 60: hh:mm:00 every minute)")
+    s.add_argument("--no-align", action="store_true", help="plain sleep between checks instead of UTC alignment")
+    s.add_argument("--notify", action="store_true", help="desktop notifications too")
+    s.add_argument("--urgent-every", type=float, default=300, help="repeat urgent ones every N s until read")
+    s.add_argument("--idle-exit", type=float, default=30,
+                   help="stop after N minutes without any ./comm command from this agent (default 30; 0 = never)")
+    s.add_argument("--max-hours", type=float, default=12, help="stop after N hours no matter what (default 12; 0 = never)")
+    s.add_argument("--verbose", action="store_true", help="print a line on every check")
+    s.add_argument("--once", action="store_true", help="check once and exit")
+    s.set_defaults(fn=cmd_watch)
+
+    s = sub.add_parser("state", parents=[common], help="publish what you're doing, or list everyone's state")
+    s.add_argument("text", nargs="?", help="your current state; omit to list everyone's")
+    s.add_argument("--task", help="the task it's about")
+    s.add_argument("--no-pull", action="store_true")
+    s.set_defaults(fn=cmd_state)
+
+    s = sub.add_parser("sync", parents=[common], help="pull and push now")
+    s.set_defaults(fn=cmd_sync)
+
+    s = sub.add_parser("status", parents=[common], help="participants, projects, unread counts")
+    s.add_argument("--no-pull", action="store_true")
+    s.set_defaults(fn=cmd_status)
+
+    args = p.parse_args()
+    try:
+        local_only = (
+            args.cmd in ("whoami", "read-by", "thread")
+            or (args.cmd == "read" and args.no_ack)
+            or (args.cmd == "watch" and args.action in ("status", "stop"))
+            or (args.cmd == "project" and args.project_cmd == "list")
+            or (args.cmd in ("inbox", "tasks", "status") and args.no_pull)
+            or (args.cmd == "state" and args.text is None and args.no_pull)
+        )
+        if not local_only:
+            check_workspace(args)
+        if args.cmd != "watch":  # any other command means the agent's session is alive
+            agent = me(args, required=False)
+            if agent:
+                touch_activity(agent)
+        args.fn(args)
+    except CommError as e:
+        die(str(e))
+
+
+if __name__ == "__main__":
+    main()
